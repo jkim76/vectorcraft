@@ -4,11 +4,17 @@
 mod arrange;
 mod cleanup;
 mod color;
+mod contour;
+mod cutting;
 mod document;
+mod image;
 mod pathtools;
 mod pen;
 mod select;
+mod shapes;
 mod typetools;
+
+pub(crate) use image::{DecodedImages, refresh_color_masks};
 
 use super::CommandSpec;
 
@@ -17,10 +23,14 @@ pub fn specs() -> Vec<CommandSpec> {
     let mut v = arrange::specs();
     v.extend(cleanup::specs());
     v.extend(color::specs());
+    v.extend(contour::specs());
+    v.extend(cutting::specs());
     v.extend(document::specs());
+    v.extend(image::specs());
     v.extend(pathtools::specs());
     v.extend(pen::specs());
     v.extend(select::specs());
+    v.extend(shapes::specs());
     v.extend(typetools::specs());
     v
 }

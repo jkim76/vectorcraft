@@ -3,7 +3,7 @@
 
 use serde_json::{Value, json};
 use vectorcraft_color::{BlendMode, Color, GradientKind, Paint};
-use vectorcraft_doc::{AppearanceItem, FillLayer, Node};
+use vectorcraft_doc::{AppearanceItem, FillLayer, LineJoin, Node};
 
 use crate::*;
 
@@ -183,6 +183,48 @@ fn group_rows_are_the_groups_own_stack() {
     run(&mut s, "appearance.setActiveItem", json!({"index": null}));
     run(&mut s, "paint.setFill", json!({"color": "#00ff00"}));
     assert_eq!(fill_paint(&node(&s, b), 0).color().unwrap().to_hex(), "#00ff00");
+}
+
+/// #6739: `stroke.set` without an item on a group with a stroke row of its own edits that row;
+/// its members, which have no stroke (as paths a PDF import brings in), are left alone instead of
+/// each getting a black 1 pt stroke. Options alone never make a stroke visible: a row created for
+/// a join has no paint, while a weight still gives the usual black stroke.
+#[test]
+fn stroke_options_on_a_group_with_its_own_stroke_edit_that_stroke() {
+    let mut s = session();
+    let (a, b) = (rect(&mut s, 100.0), rect(&mut s, 250.0));
+    for id in [a, b] {
+        run(&mut s, "appearance.removeItem", json!({"ids": [id.0], "index": 1}));
+        assert!(node(&s, id).appearance.stroke().is_none(), "the member has no stroke row");
+    }
+    let g = NodeId(run(&mut s, "object.group", json!({"ids": [a.0, b.0]}))["id"].as_u64().unwrap());
+    run(&mut s, "appearance.addStroke", json!({"ids": [g.0]}));
+    run(&mut s, "appearance.setItem", json!({"ids": [g.0], "index": 0, "color": "#ffffff", "weight": 2}));
+    let r = run(&mut s, "stroke.set", json!({"ids": [g.0], "join": "round"}));
+    assert_eq!(r["objects"], 1, "{r}");
+    let gs = node(&s, g).appearance.stroke().unwrap().clone();
+    assert_eq!((gs.join, gs.width, gs.paint.color().map(|c| c.to_hex())), (LineJoin::Round, 2.0, Some("#ffffff".to_string())));
+    for id in [a, b] {
+        assert!(node(&s, id).appearance.stroke().is_none(), "a member keeps no stroke");
+    }
+    // A group without a stroke of its own still reaches its members; for a join alone the row
+    // made on each has no paint, so nothing becomes visible.
+    let (c, d) = (rect(&mut s, 400.0), rect(&mut s, 550.0));
+    for id in [c, d] {
+        run(&mut s, "appearance.removeItem", json!({"ids": [id.0], "index": 1}));
+    }
+    let h = NodeId(run(&mut s, "object.group", json!({"ids": [c.0, d.0]}))["id"].as_u64().unwrap());
+    run(&mut s, "stroke.set", json!({"ids": [h.0], "join": "bevel"}));
+    for id in [c, d] {
+        let st = node(&s, id).appearance.stroke().cloned().expect("a stroke row for the join");
+        assert_eq!((st.paint, st.join), (Paint::None, LineJoin::Bevel), "no paint for a join alone");
+    }
+    // A weight is a visible stroke: an object without one gets the black stroke, as before.
+    let e = rect(&mut s, 700.0);
+    run(&mut s, "appearance.removeItem", json!({"ids": [e.0], "index": 1}));
+    run(&mut s, "stroke.set", json!({"ids": [e.0], "weight": 3}));
+    let st = node(&s, e).appearance.stroke().cloned().unwrap();
+    assert_eq!((st.paint, st.width), (Paint::solid(Color::BLACK), 3.0));
 }
 
 #[test]
@@ -647,6 +689,28 @@ fn edits_change_the_active_row_of_the_first_selected_object() {
     assert!(!e.contains("internal error"), "{e}");
 }
 
+/// After an aligned Remove Item or Duplicate Item, the active row follows the rows that changed in
+/// the first selected object, also when that object paints above the others.
+#[test]
+fn aligned_remove_and_duplicate_keep_the_active_row_of_the_first_selected_object() {
+    let mut s = session();
+    let (_, b) = reversed_pair(&mut s);
+    run(&mut s, "appearance.setActiveItem", json!({"index": 0})); // b's red fill
+    // a's row 0 is b's white fill, row 1, so b's red fill stays at row 0.
+    run(&mut s, "appearance.removeItem", json!({"indices": [0], "aligned": true}));
+    assert_eq!(node(&s, b).appearance.items.len(), 2);
+    assert_eq!(s.appearance_item(), Some(0));
+    assert_eq!(fill_paint(&node(&s, b), 0).color().unwrap().to_hex(), "#ff0000");
+
+    let mut s = session();
+    let (_, b) = reversed_pair(&mut s);
+    run(&mut s, "appearance.setActiveItem", json!({"index": 1})); // b's white fill, a's row 0
+    // The copy goes above b's white fill, at 2; the active row stays on the original.
+    run(&mut s, "appearance.duplicateItem", json!({"indices": [0], "aligned": true}));
+    assert_eq!(node(&s, b).appearance.items.len(), 4);
+    assert_eq!(s.appearance_item(), Some(1));
+}
+
 /// `effect.apply`'s reply names the new effect by its index in the object whose row `item` is,
 /// also when the objects painted after it already have effects there.
 #[test]
@@ -980,4 +1044,37 @@ fn removing_shared_and_unshared_rows_removes_only_the_shared_ones_elsewhere() {
     run(&mut s, "appearance.removeItem", json!({"indices": [0, 1], "aligned": true}));
     assert!(node(&s, a).appearance.items.is_empty(), "a loses both");
     assert_eq!(node(&s, b).appearance.items, fills_b, "b loses only its stroke, keeping both fills");
+}
+
+#[test]
+fn invalid_aligned_flags_leave_the_appearance_alone() {
+    let mut s = session();
+    let id = rect(&mut s, 100.0);
+    run(&mut s, "effect.apply", json!({"effect": "distort.twist"}));
+    let before = node(&s, id);
+    let before_undo = s.doc().unwrap().history.undo.len();
+    for (command, params) in [
+        ("appearance.setItem", json!({"index": 0, "opacity": 50, "aligned": "true"})),
+        ("appearance.removeItem", json!({"index": 0, "aligned": 1})),
+        ("appearance.duplicateItem", json!({"index": 0, "aligned": "false"})),
+        ("appearance.moveItem", json!({"from": 0, "to": 1, "aligned": 0})),
+        ("stroke.set", json!({"item": 1, "weight": 5, "aligned": "true"})),
+        ("stroke.set", json!({"weight": 5, "aligned": "true"})),
+        ("transparency.set", json!({"item": 0, "opacity": 50, "aligned": "true"})),
+        ("effect.apply", json!({"effect": "distort.roughen", "item": 0, "aligned": "true"})),
+        ("effect.remove", json!({"index": 0, "aligned": "true"})),
+    ] {
+        assert!(s.execute(command, &params).is_err(), "{command} accepted {params}");
+        assert_eq!(node(&s, id), before, "{command} changed the object");
+        assert_eq!(s.doc().unwrap().history.undo.len(), before_undo, "{command} recorded an undo step");
+    }
+    // Null, as for every command, is the same as leaving `aligned` out.
+    run(&mut s, "appearance.removeItem", json!({"index": 0, "aligned": null}));
+    assert_eq!(node(&s, id).appearance.items.len(), before.appearance.items.len() - 1);
+    // A Pathfinder effect on loose objects groups them first: the flag is checked before that.
+    let other = rect(&mut s, 250.0);
+    run(&mut s, "select.set", json!({"ids": [id.0, other.0]}));
+    let before_undo = s.doc().unwrap().history.undo.len();
+    assert!(s.execute("effect.apply", &json!({"effect": "pathfinder.add", "aligned": "true"})).is_err());
+    assert_eq!(s.doc().unwrap().history.undo.len(), before_undo, "grouped the objects");
 }

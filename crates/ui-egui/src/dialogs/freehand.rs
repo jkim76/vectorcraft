@@ -3,7 +3,8 @@
 //! preferences. OK sets them with `tool.setOption {tool, values}`. The Pencil also has `liveFit`
 //! (Live curve fitting, on: its preview fits the stroke while it is drawn).
 //!
-//! Fields: `tool`; `fidelity` (points; Pencil, Paintbrush, Smooth and Blob Brush), `fill` (Pencil and
+//! Fields: `tool`; `fidelity` (screen pixels for the Pencil, Paintbrush and Smooth, points for the
+//! Blob Brush), `fill` (Pencil and
 //! Paintbrush), `keepSelected` (Pencil, Paintbrush and Blob Brush), `mergeOnlySelection` (Blob
 //! Brush), `closeWithin` and `editWithin` (screen pixels, 0 turns it off; Pencil and Paintbrush),
 //! `angle` (degrees) and `roundness` (percent; Blob Brush and Eraser), `livePreview` (Pencil: the stroke shows
@@ -58,12 +59,13 @@ fn label_w(ui: &egui::Ui) -> f32 {
     CONTENT_W - FIELD_W - ui.spacing().item_spacing.x
 }
 
-/// The top of the Fidelity slider (points); it starts at the lowest Fidelity the tool takes, and
-/// the field takes up to 100.
+/// The top of the Fidelity slider, in the tool's unit (screen pixels for the Pencil, Paintbrush
+/// and Smooth, points for the Blob Brush); it starts at the lowest Fidelity the tool takes,
+/// and the field takes up to 100.
 const FIDELITY_MAX: f64 = 20.0;
 
-/// Fidelity `v` stepped `n` steps by the slider's and the field's keys: an arrow steps hundredths up to 0.1 pt,
-/// tenths up to 1 pt and whole points above (a step down from 0.1 or 1 takes the finer step below
+/// Fidelity `v` stepped `n` steps by the slider's and the field's keys: an arrow steps hundredths up to 0.1,
+/// tenths up to 1 and whole units above, in the tool's unit (a step down from 0.1 or 1 takes the finer step below
 /// it); ten steps at once (Shift with an arrow, Page Up/Down) multiply or divide by ten, so they go
 /// 0.01 → 0.1 → 1 → 10.
 fn fidelity_step(v: f64, n: f64) -> f64 {
@@ -95,7 +97,7 @@ fn fidelity_step(v: f64, n: f64) -> f64 {
 
 /// Where Fidelity `v` sits on a slider over `(min, max)`, from 0 to 1. The rail is logarithmic, so
 /// the low values, where the stroke is followed closely, get as much of it as the high ones
-/// (0.01–1 pt takes most of a 0.01–20 rail).
+/// (0.01–1 takes most of a 0.01–20 rail, in the tool's unit).
 fn fidelity_at(v: f64, (min, max): (f64, f64)) -> f32 {
     if !(v.is_finite() && min > 0.0 && max > min) {
         return 0.0;
@@ -103,7 +105,7 @@ fn fidelity_at(v: f64, (min, max): (f64, f64)) -> f32 {
     ((v.clamp(min, max) / min).ln() / (max / min).ln()) as f32
 }
 
-/// The Fidelity at `x` (0 to 1) on a slider over `(min, max)`: hundredths below 1 pt, tenths above.
+/// The Fidelity at `x` (0 to 1) on a slider over `(min, max)`: hundredths below 1, tenths above, in the tool's unit.
 fn fidelity_from(x: f32, (min, max): (f64, f64)) -> f64 {
     let v = min * (max / min).powf(f64::from(x.clamp(0.0, 1.0)));
     let step = if v < 1.0 { 100.0 } else { 10.0 };
@@ -166,16 +168,20 @@ fn blob_size(ui: &mut egui::Ui, d: &mut Dialog) {
 fn fidelity(ui: &mut egui::Ui, d: &mut Dialog) {
     let t = Tokens::get(ui.ctx());
     let v = d.f64("fidelity", 1.5);
-    let rail = (vectorcraft_tools::draw2::min_fidelity(&d.str("tool")), FIDELITY_MAX);
+    let tool = d.str("tool");
+    let rail = (vectorcraft_tools::draw2::min_fidelity(&tool), FIDELITY_MAX);
+    // The Pencil's, the Paintbrush's and the Smooth tool's Fidelity is on screen, the same at any
+    // zoom (#5729).
+    let unit = if matches!(tool.as_str(), "pencil" | "paintbrush" | "smooth") { "px" } else { "pt" };
     let rail_w = label_w(ui);
     let mut new = None;
     ui.label(egui::RichText::new(tl!("Fidelity:")).size(12.5).color(t.text));
     ui.horizontal(|ui| {
-        let shown = widgets::SliderValue::field(v, rail.0..=rail.1, "pt", 2).with_step(fidelity_step);
+        let shown = widgets::SliderValue::field(v, rail.0..=rail.1, unit, 2).with_step(fidelity_step);
         let (x, _, keyed) =
             widgets::color_slider_stepped(ui, "freehand-fidelity", tl!("Fidelity:"), Some(shown), fidelity_at(v, rail), rail_w, &|_| t.input_border);
         new = x.map(|x| fidelity_from(x, rail)).or(keyed);
-        if let Some(x) = widgets::range_field_stepped(ui, "freehand-fidelity-field", v, rail.0..=100.0, "pt", 2, FIELD_W, fidelity_step) {
+        if let Some(x) = widgets::range_field_stepped(ui, "freehand-fidelity-field", v, rail.0..=100.0, unit, 2, FIELD_W, fidelity_step) {
             new = Some(x);
         }
     });

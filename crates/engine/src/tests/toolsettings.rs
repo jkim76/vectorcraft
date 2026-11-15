@@ -91,6 +91,25 @@ fn a_gesture_keeps_what_it_changed_and_a_document_switch_keeps_options() {
     assert_eq!(s.tool_options()["segments"], json!(14));
 }
 
+/// Escape on a grid drag puts back the dividers its arrows changed, in the saved options too,
+/// while an option set during the drag stays.
+#[test]
+fn escape_on_a_drag_saves_the_options_it_put_back() {
+    use vectorcraft_tools::{Mods, PointerEvent, PointerKind, ToolKey};
+    let mut s = session();
+    select(&mut s, "rectangularGrid");
+    let v = ViewInfo { smart_guides: false, ..Default::default() };
+    s.pointer(&PointerEvent::new(PointerKind::Down, 100.0, 100.0), v).unwrap();
+    s.pointer(&PointerEvent::new(PointerKind::Drag, 200.0, 180.0), v).unwrap();
+    s.tool_key(ToolKey::Up, Mods::default(), v).unwrap();
+    // Saves every option, the rows the arrow changed included.
+    s.set_tool_option("columns", &json!(8));
+    assert_eq!(s.prefs.tool_settings["rectangularGrid"]["rows"], json!(6));
+    s.tool_key(ToolKey::Escape, Mods::default(), v).unwrap();
+    let saved = &s.prefs.tool_settings["rectangularGrid"];
+    assert_eq!((saved["rows"].clone(), saved["columns"].clone()), (json!(5), json!(8)));
+}
+
 /// A dropped press (a long touch, a canceled touch, a second finger) keeps nothing it began: the
 /// tool ends at rest with the options it had before the press, and the options the drag changed
 /// are not stored. A release stores them.
@@ -220,6 +239,118 @@ fn options_are_saved_with_the_preferences() {
     // Resetting the preferences keeps them.
     t.execute("prefs.reset", &json!({})).unwrap();
     assert_eq!(t.prefs.tool_settings["polygon"]["sides"], json!(9));
+}
+
+#[test]
+fn spiral_decay_is_normalized_for_active_and_inactive_tools_and_preferences() {
+    let mut s = session();
+    for active in [false, true] {
+        select(&mut s, if active { "spiral" } else { "selection" });
+        let options = s.set_tool_option_cmd(&json!({"tool": "spiral", "values": {"decay": 150, "segments": 4, "clockwise": false}})).unwrap();
+        assert_eq!(options["decay"], json!(99.99));
+        assert_eq!(s.tool_options_of("spiral")["decay"], json!(99.99));
+        assert_eq!(s.prefs.tool_settings["spiral"]["decay"], json!(99.99));
+        assert_eq!(s.tool_id(), if active { "spiral" } else { "selection" });
+        select(&mut s, "selection");
+        select(&mut s, "spiral");
+        assert_eq!(s.tool_options()["decay"], json!(99.99));
+    }
+    let saved = serde_json::to_string(&s.prefs).unwrap();
+    let mut restored = session();
+    restored.apply_prefs(serde_json::from_str(&saved).unwrap());
+    select(&mut restored, "spiral");
+    assert_eq!(restored.tool_options(), json!({"decay": 99.99, "segments": 4, "clockwise": false}));
+}
+
+#[test]
+fn legacy_spiral_decay_preferences_report_the_ratio_drawn_after_reopening() {
+    use vectorcraft_geom::Point;
+    use vectorcraft_tools::{PointerEvent, PointerKind};
+
+    // Older versions saved 100–150, although their geometry already capped the ratio at 0.9999.
+    for clockwise in [false, true] {
+        let mut s = session();
+        let mut prefs = Prefs::default();
+        prefs.tool_settings.insert("spiral".into(), json!({"decay": 150, "segments": 4, "clockwise": clockwise}).as_object().unwrap().clone());
+        s.apply_prefs(serde_json::from_str(&serde_json::to_string(&prefs).unwrap()).unwrap());
+        let view = ViewInfo { smart_guides: false, ..Default::default() };
+        s.select_tool("spiral", view).unwrap();
+        let decay = s.tool_options()["decay"].as_f64().unwrap();
+        assert_eq!(decay, 99.99);
+        let before = s.doc().unwrap().history.undo.len();
+        for (kind, x) in [(PointerKind::Down, 200.0), (PointerKind::Drag, 300.0), (PointerKind::Up, 300.0)] {
+            s.pointer(&PointerEvent::new(kind, x, 200.0), view).unwrap();
+        }
+        let d = s.doc().unwrap();
+        assert_eq!(d.history.undo.len(), before + 1);
+        assert_eq!(d.selection.objects.len(), 1);
+        let id = d.selection.objects[0];
+        let path = d.doc.node(id).unwrap().path_data().unwrap().clone();
+        let anchors = &path.subpaths[0].anchors;
+        assert_eq!(anchors.len(), 5);
+        assert!(!path.is_closed());
+        let center = Point::new(200.0, 200.0);
+        // The path runs from the centre end outwards, and decay is per full wind: four quarter-turn
+        // segments give the decay.
+        for pair in anchors.windows(2) {
+            let ratio = pair[0].p.distance(center) / pair[1].p.distance(center);
+            assert!((100.0 * ratio.powi(4) - decay).abs() < 1e-9);
+        }
+        assert_eq!(s.prefs.tool_settings["spiral"]["decay"], json!(99.99));
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert!(s.doc().unwrap().doc.node(id).is_none());
+        s.execute("edit.redo", &json!({})).unwrap();
+        assert_eq!(s.doc().unwrap().doc.node(id).unwrap().path_data().unwrap(), &path);
+    }
+}
+
+/// Escape on a polygon or rounded rectangle drag puts back the side count or corner radius its
+/// arrows changed, in the saved options and the Corner Radius preference too.
+#[test]
+fn escape_on_a_shape_drag_saves_the_option_it_put_back() {
+    use vectorcraft_tools::{Mods, PointerEvent, PointerKind, ToolKey};
+    let mut s = session();
+    let v = ViewInfo { smart_guides: false, ..Default::default() };
+    let drag = |s: &mut Session| {
+        s.pointer(&PointerEvent::new(PointerKind::Down, 100.0, 100.0), v).unwrap();
+        s.pointer(&PointerEvent::new(PointerKind::Drag, 200.0, 180.0), v).unwrap();
+        s.tool_key(ToolKey::Up, Mods::default(), v).unwrap();
+        // Saves every option, the one the arrow changed included.
+        s.set_tool_option("length", &json!(50));
+    };
+    select(&mut s, "polygon");
+    drag(&mut s);
+    assert_eq!(s.prefs.tool_settings["polygon"]["sides"], json!(7));
+    s.tool_key(ToolKey::Escape, Mods::default(), v).unwrap();
+    assert_eq!(s.prefs.tool_settings["polygon"]["sides"], json!(6));
+    select(&mut s, "roundedRectangle");
+    let radius = s.prefs.corner_radius;
+    drag(&mut s);
+    assert_eq!(s.prefs.corner_radius, radius + 1.0);
+    s.tool_key(ToolKey::Escape, Mods::default(), v).unwrap();
+    assert_eq!(s.prefs.corner_radius, radius);
+}
+
+/// Setting another tool's option during a polygon drag leaves the drag's options alone: Escape
+/// still puts back the side count the arrow changed.
+#[test]
+fn escape_puts_back_the_sides_after_another_tool_s_option_is_set() {
+    use vectorcraft_tools::{Mods, PointerEvent, PointerKind, ToolKey};
+    let mut s = session();
+    let v = ViewInfo { smart_guides: false, ..Default::default() };
+    select(&mut s, "polygon");
+    s.pointer(&PointerEvent::new(PointerKind::Down, 100.0, 100.0), v).unwrap();
+    s.pointer(&PointerEvent::new(PointerKind::Drag, 200.0, 180.0), v).unwrap();
+    s.tool_key(ToolKey::Up, Mods::default(), v).unwrap();
+    // Saves every option, the one the arrow changed included.
+    s.set_tool_option("length", &json!(50));
+    let values = json!({"points": 9});
+    s.set_tool_options(Some("star"), values.as_object().unwrap());
+    assert_eq!(s.tool_options()["sides"], json!(7), "the drag keeps its side count");
+    s.tool_key(ToolKey::Escape, Mods::default(), v).unwrap();
+    assert_eq!(s.tool_options()["sides"], json!(6));
+    assert_eq!(s.prefs.tool_settings["polygon"]["sides"], json!(6));
+    assert_eq!(s.prefs.tool_settings["star"]["points"], json!(9));
 }
 
 /// The Fidelity an Alt smoothing drag uses on a selected path.
